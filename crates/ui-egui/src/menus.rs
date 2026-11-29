@@ -118,7 +118,7 @@ const FILE: &[&str] = &[
     "print.dialog",
     QUIT,
 ];
-const CREATE: &[&str] = &["create.file", "create.multiple", "create.multiple_separate", "create.images", "create.clipboard"];
+const CREATE: &[&str] = &["create.file", "create.multiple", "create.multiple_separate", "create.images", "create.clipboard", "create.scanner"];
 const EXPORT: &[&str] = &["export.docx", "export.pptx", "export.rtf", "export.html", "export.text", SEP, "export.image", "export.all_images"];
 const PROTECT: &[&str] = &["protect.password", "protect.remove", "protect.unlock", SEP, "protect.properties"];
 const EDIT: &[&str] = &[
@@ -311,7 +311,11 @@ impl PdfCraftApp {
                 };
                 nodes.push(node);
                 match after.as_str() {
-                    "page.combine" => nodes.push(Node::submenu(tl!("Create"), list(CREATE, &mut used))),
+                    "page.combine" => {
+                        let create: Vec<&'static str> =
+                            CREATE.iter().copied().filter(|id| *id != "create.scanner" || pdfcraft_scan::SUPPORTED).collect();
+                        nodes.push(Node::submenu(tl!("Create"), list(&create, &mut used)));
+                    }
                     "optimize.advanced" => {
                         nodes.push(Node::submenu(tl!("Export"), list(EXPORT, &mut used)));
                         nodes.push(Node::Separator);

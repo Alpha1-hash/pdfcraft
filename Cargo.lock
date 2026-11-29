@@ -6614,6 +6614,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdfcraft-scan"
+version = "0.22.0"
+dependencies = [
+ "log",
+ "thiserror 2.0.21",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "pdfcraft-sign"
 version = "0.22.0"
 dependencies = [
@@ -6695,6 +6705,7 @@ dependencies = [
  "pdfcraft-ocr",
  "pdfcraft-platform",
  "pdfcraft-render",
+ "pdfcraft-scan",
  "pdfcraft-xfa",
  "plist",
  "proptest",

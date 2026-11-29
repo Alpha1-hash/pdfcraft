@@ -1,0 +1,37 @@
+[package]
+name = "pdfcraft-scan"
+description = "Scanner capture for Create PDF from Scanner: native WIA 2.0 on Windows, a stub elsewhere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Not `workspace = true`: talking to WIA means COM calls, which are `unsafe`. The workspace forbids
+# `unsafe_code`; this crate denies it everywhere except `src/windows/` (see the `allow` in `windows/mod.rs`).
+# The clippy table is copied from the workspace table.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+
+[dependencies]
+thiserror = { workspace = true }
+# Debug lines for hardware tests (`RUST_LOG=pdfcraft_scan=debug`); the app installs the logger.
+log = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# WIA 2.0 (IWiaDevMgr2 / IWiaItem2 / IWiaTransfer) and the COM plumbing it needs. The version is the one
+# already in Cargo.lock (accesskit_windows).
+# The `#[implement]` macro names this crate directly.
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Devices_ImageAcquisition",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }

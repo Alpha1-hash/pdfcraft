@@ -103,6 +103,8 @@ pub struct Behavior {
     pub fill_text_border_color: Option<[f64; 3]>,
     /// JSON text: the Redact defaults.
     pub redact_prefs: Option<String>,
+    /// JSON text: Create ▸ Scanner's last scanner and settings.
+    pub scanner: Option<String>,
 }
 
 impl Behavior {
@@ -597,6 +599,7 @@ pub fn import_json(text: &str) -> (PdfCraftSettings, Vec<SectionError>) {
             fill_text_border_shape: r.string("fill_text_border_shape"),
             fill_text_border_color: r.typed("fill_text_border_color"),
             redact_prefs: r.text("redact_prefs"),
+            scanner: r.text("scanner"),
         }
     };
 

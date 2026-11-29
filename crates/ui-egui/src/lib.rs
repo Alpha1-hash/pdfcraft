@@ -181,6 +181,7 @@ use workflows::optimize_ui;
 use workflows::print_paper;
 use workflows::print_ui;
 use workflows::scan_clean_ui;
+use workflows::scan_ui;
 use workflows::web_print;
 
 /// A background job queue of the app, built over the host's jobs and the app's wake.
@@ -606,6 +607,10 @@ pub struct PdfCraftApp {
     pub organize_zoom: f64,
     /// Images waiting for the resolution choice (released on cancel).
     pub image_import: Option<create_ui::ImageImport>,
+    /// Create PDF from Scanner: the scanner search, its dialog or the running scan.
+    pub(crate) scan_flow: Option<scan_ui::ScanFlow>,
+    /// Create PDF from Scanner: the last scanner and settings (kept in the settings).
+    pub(crate) scanner_prefs: scan_ui::ScannerPrefs,
     /// The custom stamp library.
     pub custom_stamps: Vec<stamps_ui::CustomStamp>,
     /// Create custom stamp, while it is open.

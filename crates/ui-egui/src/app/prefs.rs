@@ -196,6 +196,7 @@ impl PdfCraftApp {
             // Absent is "the text's colour": TOML has no null.
             fill_text_border_color: self.fill_text_default.color,
             redact_prefs: json_text(&self.redact_defaults.to_json()),
+            scanner: json_text(&self.scanner_prefs),
         };
         let view = settings::View {
             reading_colors: Some(self.reading_colors),
@@ -490,6 +491,10 @@ impl PdfCraftApp {
         // Scan & OCR choices (language, engine, strategy, output mode, preprocessing and skip
         // flags); unknown or malformed values keep the defaults.
         self.ocr_draft.apply_pref(&parsed(&b.ocr).unwrap_or(serde_json::Value::Null));
+        // Create ▸ Scanner's last scanner and settings; unknown values fall back when used (`ScannerPrefs::options`).
+        if let Some(prefs) = parsed(&b.scanner).and_then(|v| serde_json::from_value(v).ok()) {
+            self.scanner_prefs = prefs;
+        }
         if let Some(defaults) = b.default_zoom.as_deref().and_then(|zoom| self.view_defaults.with_zoom(zoom)) {
             self.view_defaults = defaults;
         }

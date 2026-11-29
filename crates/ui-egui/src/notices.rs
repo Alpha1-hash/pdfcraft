@@ -27,6 +27,8 @@ pub enum ProgressKey {
     ScanClean,
     /// Text recognition, one run or a batch.
     Ocr,
+    /// Create PDF from Scanner: pages arriving from the scanner.
+    Scan,
 }
 
 /// A background job's progress, shown on its card until the job is done.
@@ -58,6 +60,7 @@ pub fn title(key: ProgressKey) -> String {
         ProgressKey::Print => tl!("Printing").to_owned(),
         ProgressKey::ScanClean => tl!("Cleaning up scans").to_owned(),
         ProgressKey::Ocr => tl!("Recognizing text").to_owned(),
+        ProgressKey::Scan => tl!("Scanning").to_owned(),
     }
 }
 
@@ -181,6 +184,7 @@ fn route(app: &mut PdfCraftApp, end: &NoticeEnd) {
         ProgressKey::ScanClean => app.cancel_scan_clean(),
         ProgressKey::Ocr if app.ocr_batch.is_some() => app.cancel_ocr_batch(),
         ProgressKey::Ocr => app.cancel_ocr(),
+        ProgressKey::Scan => app.cancel_scan(),
         // These jobs offer no Cancel.
         ProgressKey::Export | ProgressKey::Action | ProgressKey::Print => {}
     }

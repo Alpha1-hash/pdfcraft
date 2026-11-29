@@ -447,6 +447,8 @@ impl PdfCraftApp {
             combine_zoom: 1.0,
             organize_zoom: 1.0,
             image_import: None,
+            scan_flow: None,
+            scanner_prefs: Default::default(),
             custom_stamps: Vec::new(),
             stamp_dialog: None,
             optimize_run: None,
@@ -811,6 +813,7 @@ impl PdfCraftApp {
         self.auto_ocr_scanned_page(ctx);
         self.poll_ocr(ctx);
         self.poll_optimize();
+        self.poll_scan(ctx);
         self.poll_scan_clean();
         self.poll_action();
         // The OCR Verify screen's runs and re-reads may have finished while no frame was drawn.

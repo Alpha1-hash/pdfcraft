@@ -98,6 +98,7 @@ fn results(app: &mut PdfCraftApp, ctx: &egui::Context) {
     // Workflows.
     crate::optimize_ui::pass(app, ctx);
     crate::create_ui::pass(app);
+    crate::scan_ui::pass(app, ctx);
     crate::a11y_ui::pass(ctx, app);
     crate::actions_ui::pass(app);
     crate::export_ui::pass(ctx, app);

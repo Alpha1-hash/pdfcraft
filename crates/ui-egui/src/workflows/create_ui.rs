@@ -239,8 +239,13 @@ impl PdfCraftApp {
         }
         let name =
             if let Some((name, _)) = images.first().filter(|_| images.len() == 1) { format!("{}.pdf", stem(name)) } else { "Images.pdf".to_string() };
+        self.create_images_named(&name, images, resolution);
+    }
+
+    /// One new document called `name` from `images`, one page each (Create ▸ Images and Create ▸ Scanner).
+    pub(crate) fn create_images_named(&mut self, name: &str, images: Vec<(String, Vec<u8>)>, resolution: pdfcraft_engine::ImageResolution) {
         let created = self.session.create_from_images_with_resolution(&images, resolution).map_err(|e| e.to_string());
-        if let Err(e) = created.and_then(|bytes| self.open_new_document(&name, bytes)) {
+        if let Err(e) = created.and_then(|bytes| self.open_new_document(name, bytes)) {
             self.notify_fmt("Couldn't create a PDF: {e}", &[("e", &e.to_string())]);
         }
     }
