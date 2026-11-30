@@ -69,9 +69,16 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   and `rotate_pixels` turns a raster exactly. Create ▸ Scanner's Auto-rotate turns scanned pages
   upright with it, and the orientation preprocessing step tries it before its projection-profile
   fallback. Unclear pages (photos, little text, all capitals) are "don't know", never a guess.
-- **Tilted scans** (`scan_pages`): `detect_skew` a page's text-line angle (±5°, shear-scored row
-  profiles, 0.05° steps) and `deskew` straightens it with the paper colour in the corners. Create
-  ▸ Scanner's Deskew pages uses them. No curve (page bow) correction.
+- **Book spreads and tilted scans** (`scan_pages`): `dark_border` finds the scanner bed/lid around
+  the paper, `find_spine` the gutter of a two-page spread (the least inked column in the middle
+  40 %, ink measured as local contrast so the fold's shadow reads as empty, with text on both
+  sides; the shadow's darkest column is the cut, otherwise one page with the reason),
+  `split_spread` does border, orientation and spine together on the printed area (`text_box`) and
+  turns a book laid sideways on a portrait flatbed before cutting it (tests: deterministic
+  synthetic sideways spreads in `synthetic`),
+  `detect_skew` a page's text-line angle (±5°, shear-scored row profiles, 0.05° steps) and `deskew`
+  straightens it with the paper colour in the corners. Create ▸ Scanner's Split book pages and
+  Deskew pages use them. No curve (page bow) correction.
 - **Searchable output preserves Unicode without display fonts.** The engine uses empty
   Type3 character programs and `/ToUnicode` maps for non-WinAnsi words, leaving the scan
   unchanged. WinAnsi words use `/PCHelv`; the `/OCR` layer is fitted to each word's box.

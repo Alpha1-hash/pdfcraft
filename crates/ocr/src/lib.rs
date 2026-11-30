@@ -27,6 +27,7 @@ pub mod orientation;
 mod pitch;
 pub mod preprocess;
 pub mod scan_pages;
+pub mod synthetic;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tesseract;
 mod tiles;

@@ -36,7 +36,7 @@ pub enum ScanFlow {
     Scanning(ScanRun),
     /// "Scan more pages?" is open over the pages scanned so far.
     Asking(Pages),
-    /// The scan is complete; pages are being turned upright and straightened before the PDF is made.
+    /// The scan is complete; pages are being split, turned upright and straightened before the PDF is made.
     Finishing(Finish),
 }
 
@@ -45,6 +45,8 @@ pub enum ScanFlow {
 pub struct AfterScan {
     /// Turn pages scanned sideways or upside down upright (from their text lines; no OCR needed).
     pub auto_rotate: bool,
+    /// Split a two-page book spread at its spine (trimming the dark scanner border first).
+    pub split: bool,
     /// Straighten pages tilted by a fraction of a degree or more.
     pub deskew: bool,
 }
@@ -138,6 +140,8 @@ pub struct ScannerPrefs {
     pub prompt: bool,
     /// "Auto-rotate pages" (on unless turned off).
     pub auto_rotate: bool,
+    /// "Split book pages" (off unless turned on).
+    pub split: bool,
     /// "Deskew pages" (on unless turned off).
     pub deskew: bool,
 }
@@ -159,13 +163,14 @@ impl ScannerPrefs {
             size: size_id(options.page_size).into(),
             prompt: true,
             auto_rotate: true,
+            split: false,
             deskew: true,
         }
     }
 
     /// What to do once the scan is complete.
     pub fn after(&self) -> AfterScan {
-        AfterScan { auto_rotate: self.auto_rotate, deskew: self.deskew }
+        AfterScan { auto_rotate: self.auto_rotate, split: self.split, deskew: self.deskew }
     }
 
     /// The options these preferences ask for; unknown values fall back to the defaults.
@@ -345,6 +350,7 @@ fn scanner_dialog(ctx: &egui::Context, devices: &[ScanDevice], prefs: &ScannerPr
     fields.set("prompt", FieldValue::Bool(prefs.prompt));
     let after = prefs.after();
     fields.set("auto_rotate", FieldValue::Bool(after.auto_rotate));
+    fields.set("split", FieldValue::Bool(after.split));
     fields.set("deskew", FieldValue::Bool(after.deskew));
     let names: Vec<(String, String)> = devices.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
     HostedParamDialog::new(ctx, SCANNER_DIALOG, fields, move |fields| {
@@ -368,6 +374,9 @@ fn scanner_dialog(ctx: &egui::Context, devices: &[ScanDevice], prefs: &ScannerPr
             Param::new("prompt", tl!("Prompt for scanning more pages"), ParamKind::bool(true)),
             Param::new("auto_rotate", tl!("Auto-rotate pages"), ParamKind::bool(true)).tooltip(tl!(
                 "Turns pages scanned sideways or upside down upright, judged from their lines of text. Pages it can't judge (photos, very little text) are left as scanned."
+            )),
+            Param::new("split", tl!("Split book pages"), ParamKind::bool(false)).tooltip(tl!(
+                "For an open book scanned as one image: trims the dark scanner border and splits the scan at the spine into the left and right pages. A scan without a clear spine stays one page."
             )),
             Param::new("deskew", tl!("Deskew pages"), ParamKind::bool(true)).tooltip(tl!(
                 "Straightens each page whose lines of text are tilted (0.2° to 5°), filling the corners with the paper colour. Level pages are left untouched."
@@ -455,6 +464,7 @@ pub(crate) fn pass(app: &mut PdfCraftApp, ctx: &egui::Context) {
         let prefs = ScannerPrefs {
             prompt,
             auto_rotate: answer.fields.bool("auto_rotate").unwrap_or(true),
+            split: answer.fields.bool("split").unwrap_or(false),
             deskew: answer.fields.bool("deskew").unwrap_or(true),
             ..ScannerPrefs::of(Some(device.clone()), &options)
         };
@@ -476,15 +486,20 @@ pub(crate) fn pass(app: &mut PdfCraftApp, ctx: &egui::Context) {
 /// What [`process_page`] found for one output page (for tests and the log).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PageNotes {
+    /// This page is one half of a split spread.
+    pub split: bool,
+    /// Quarter turns clockwise given to the whole scan to find the spine (a spread scanned sideways).
+    pub spread_turns: u32,
     /// The orientation check, when Auto-rotate was on.
     pub orientation: Option<pdfcraft_ocr::OrientationGuess>,
     /// The tilt measured, when Deskew was on.
     pub skew: Option<pdfcraft_ocr::scan_pages::SkewGuess>,
 }
 
-/// One scanned image made ready for the PDF, in the pipeline's order: turn the page upright (90° steps), then
-/// straighten (deskew) it by its text lines. A page nothing was done to keeps its scanned bytes; changed pages are
-/// re-encoded as PNG. An image that can't be read is kept as scanned. Every decision is logged.
+/// One scanned image made ready for the PDF, in the pipeline's order: split a book spread into its two pages (after
+/// trimming the dark scanner border), turn each page upright (90° steps), then straighten (deskew) each page by its
+/// own text lines. A page nothing was done to keeps its scanned bytes; changed pages are re-encoded as PNG. An image
+/// that can't be read is kept as scanned. Every decision is logged.
 pub(crate) fn process_page(page: ScannedPage, after: &AfterScan) -> Vec<(ScannedPage, PageNotes)> {
     use craft_image_codecs::{EncodeOptions, Format, Image, SampleType};
     use pdfcraft_ocr::scan_pages;
@@ -503,7 +518,36 @@ pub(crate) fn process_page(page: ScannedPage, after: &AfterScan) -> Vec<(Scanned
     // (pixels, width, height, changed, notes) per output page.
     let mut parts: Vec<(Vec<u8>, u32, u32, bool, PageNotes)> = Vec::new();
     let pixels = image.into_data();
-    parts.push((pixels, w, h, false, PageNotes::default()));
+    if after.split {
+        let spread = scan_pages::split_spread(&pixels, w, h, c, after.auto_rotate);
+        drop(pixels);
+        if !spread.border.is_empty() {
+            log::debug!("scan: page {n}: trimmed the dark scanner border {:?}", spread.border);
+        }
+        if let Some(guess) = &spread.orientation {
+            log::debug!(
+                "scan: page {n}: whole-scan orientation {} (empty-row share {:.2} / {:.2} turned, ascender ratio {:.2}, {} lines){}",
+                if guess.sure { "found" } else { "unclear" },
+                guess.gaps[0],
+                guess.gaps[1],
+                guess.ascender_ratio,
+                guess.lines,
+                if spread.turns == 0 { String::new() } else { format!("; turned {}° clockwise to look for the spine", spread.turns * 90) }
+            );
+        }
+        let changed = !spread.border.is_empty() || spread.turns != 0;
+        if spread.spine.split.is_some() {
+            log::debug!("scan: page {n}: split into two pages: {}", spread.spine.why);
+        } else {
+            log::debug!("scan: page {n}: not split ({})", spread.spine.why);
+        }
+        let split = spread.pages.len() == 2;
+        for (px, pw, ph) in spread.pages {
+            parts.push((px, pw, ph, changed || split, PageNotes { split, spread_turns: spread.turns, ..PageNotes::default() }));
+        }
+    } else {
+        parts.push((pixels, w, h, false, PageNotes::default()));
+    }
     let count = parts.len();
     let mut out = Vec::with_capacity(count);
     for (i, (mut px, mut pw, mut ph, mut changed, mut notes)) in parts.into_iter().enumerate() {
@@ -555,7 +599,7 @@ pub(crate) fn process_page(page: ScannedPage, after: &AfterScan) -> Vec<(Scanned
 
 /// Whether anything is done to the pages between the scan and the PDF.
 fn fixes_pages(after: &AfterScan) -> bool {
-    after.auto_rotate || after.deskew
+    after.auto_rotate || after.deskew || after.split
 }
 
 impl PdfCraftApp {
@@ -1193,18 +1237,142 @@ mod tests {
     }
 
     #[test]
-    fn auto_rotate_and_deskew_are_remembered() {
+    fn split_and_deskew_are_remembered_with_split_off_and_deskew_on_by_default() {
         let mut app = PdfCraftApp::for_unit_tests();
-        assert!(app.scanner_prefs.auto_rotate && app.scanner_prefs.deskew, "auto-rotate and deskew on by default");
-        app.scanner_prefs.auto_rotate = false;
+        assert!(!app.scanner_prefs.split && app.scanner_prefs.deskew);
+        app.scanner_prefs.split = true;
         app.scanner_prefs.deskew = false;
         let mut restored = PdfCraftApp::for_unit_tests();
         restored.apply_settings(&app.settings_snapshot());
-        assert_eq!(restored.scanner_prefs.after(), AfterScan { auto_rotate: false, deskew: false });
-        // Preferences saved before these existed keep the defaults.
-        let old: ScannerPrefs =
-            serde_json::from_str(r#"{"device":"d","source":"feeder","color":"gray","dpi":200,"size":"a4","prompt":true}"#).unwrap();
-        assert_eq!(old.after(), AfterScan { auto_rotate: true, deskew: true });
+        let after = restored.scanner_prefs.after();
+        assert!(after.split && !after.deskew);
+        // Older preferences keep the defaults.
+        let old: ScannerPrefs = serde_json::from_str(r#"{"auto_rotate":false}"#).unwrap();
+        assert!(!old.split && old.deskew);
+    }
+
+    /// An open book as one image: `left` and `right` side by side on a dark scanner bed, with a shaded gutter. The left
+    /// page is tilted `tilt` degrees.
+    fn book_spread(tilt: f32) -> ScannedPage {
+        use pdfcraft_ocr::scan_pages;
+        let gray = |p: ScannedPage| {
+            let img =
+                craft_image_codecs::decode(&p.bytes).unwrap().convert(craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8);
+            (img.width(), img.height(), img.into_data())
+        };
+        let (pw, ph, left) = gray(text_scan(1, 0));
+        let left = if tilt == 0.0 { left } else { scan_pages::deskew(&left, pw, ph, 1, -tilt, &[255]) };
+        let (_, _, right) = gray(text_scan(2, 0));
+        let (gutter, bed) = (30u32, 40u32);
+        let (w, h) = (bed + 2 * pw + gutter, bed + ph);
+        let mut out = vec![20u8; (w * h) as usize];
+        for y in 0..ph {
+            let row = ((y + bed) * w) as usize;
+            for x in 0..pw {
+                out[row + (bed + x) as usize] = left[(y * pw + x) as usize];
+                out[row + (bed + pw + gutter + x) as usize] = right[(y * pw + x) as usize];
+            }
+            for g in 0..gutter {
+                // Shadow deepening into the spine.
+                let d = (g as i32 - gutter as i32 / 2).unsigned_abs() as f32 / (gutter / 2) as f32;
+                out[row + (bed + pw + g) as usize] = (150.0 + 100.0 * d) as u8;
+            }
+        }
+        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Gray, out).unwrap();
+        let bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+        ScannedPage { number: 1, format: PageFormat::Png, bytes, dpi: 100 }
+    }
+
+    #[test]
+    fn a_book_spread_is_split_into_two_pages_and_only_the_tilted_one_is_straightened() {
+        let after = AfterScan { auto_rotate: true, split: true, deskew: true };
+        let out = process_page(book_spread(1.5), &after);
+        assert_eq!(out.len(), 2, "left then right");
+        let (left, right) = (&out[0].1, &out[1].1);
+        assert!(left.split && right.split);
+        let lskew = left.skew.unwrap();
+        assert!(lskew.skewed && (lskew.degrees.abs() - 1.5).abs() < 0.3, "left {lskew:?}");
+        assert!(!right.skew.unwrap().skewed, "right {right:?}");
+        for (page, _) in &out {
+            let (w, h) = size_of(page);
+            assert!(h > w && w > 800 && w < 900, "a page each: {w} x {h}");
+        }
+        // Straightened, the left page measures level.
+        let img =
+            craft_image_codecs::decode(&out[0].0.bytes).unwrap().convert(craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8);
+        let again = pdfcraft_ocr::scan_pages::detect_skew(img.data(), img.width(), img.height());
+        assert!(again.degrees.abs() < 0.2, "after: {again:?}");
+        // Split off, the spread stays one image; a page that is level and not split keeps its scanned bytes.
+        let one = process_page(book_spread(0.0), &AfterScan { deskew: true, ..AfterScan::default() });
+        assert_eq!(one.len(), 1);
+        let level = text_scan(3, 0);
+        let kept = process_page(level.clone(), &AfterScan { auto_rotate: true, deskew: true, ..AfterScan::default() });
+        assert!(kept.len() == 1 && kept[0].0.bytes == level.bytes);
+        // A single page with split on: no spine, kept whole.
+        let single = process_page(text_scan(4, 0), &after);
+        assert!(single.len() == 1 && !single[0].1.split);
+    }
+
+    #[test]
+    fn a_split_spread_makes_two_pdf_pages() {
+        let ctx = egui::Context::default();
+        let mut app = PdfCraftApp::for_unit_tests();
+        let after = AfterScan { auto_rotate: true, split: true, deskew: true };
+        let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Flatbed) };
+        app.finish_scan_round(&ctx, pages, vec![book_spread(1.0), text_scan(2, 0)], false, Ok(()));
+        finish(&mut app, &ctx);
+        let pages = &app.session.docs()[0].info.pages;
+        assert_eq!(pages.len(), 3, "spread split in two, plus the single page");
+        assert!(pages.iter().all(|p| p.height > p.width));
+    }
+
+    /// A synthetic sideways book scan as a PNG, matching the WIA portrait delivery of a book laid on its side.
+    fn sideways_book_page(left: f32, right: f32) -> ScannedPage {
+        let (g, w, h) = pdfcraft_ocr::synthetic::sideways_book_scan(left, right);
+        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Gray, g).unwrap();
+        let bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+        ScannedPage { number: 1, format: PageFormat::Png, bytes, dpi: 100 }
+    }
+
+    #[test]
+    fn a_book_laid_sideways_on_the_flatbed_is_split_and_both_pages_straightened() {
+        // The spread comes out portrait, the case that used to be kept whole and deskewed as one page.
+        let page = sideways_book_page(0.5, -2.0);
+        for auto_rotate in [true, false] {
+            let after = AfterScan { auto_rotate, split: true, deskew: true, ..AfterScan::default() };
+            let out = process_page(page.clone(), &after);
+            assert_eq!(out.len(), 2, "auto-rotate {auto_rotate}");
+            for (p, notes) in &out {
+                assert!(notes.split && notes.spread_turns % 2 == 1, "{notes:?}");
+                assert!(notes.skew.is_some_and(|s| s.skewed), "both pages straightened: {notes:?}");
+                let (w, h) = size_of(p);
+                assert!(h > w, "upright page {w} x {h}");
+            }
+        }
+    }
+
+    /// A sample scan: `PDFCRAFT_SPREAD_SAMPLE` names a scan of an open book; the pages come out as PNGs in
+    /// `PDFCRAFT_SPREAD_OUT` (default /tmp), with the angles printed.
+    #[test]
+    #[ignore = "needs a sample scan"]
+    fn sample_book_spread_is_split_and_deskewed() {
+        let Some(path) = std::env::var_os("PDFCRAFT_SPREAD_SAMPLE") else { return };
+        let dir = std::env::var("PDFCRAFT_SPREAD_OUT").unwrap_or_else(|_| "/tmp".into());
+        let prefix = std::env::var("PDFCRAFT_SPREAD_PREFIX").unwrap_or_else(|_| "page".into());
+        let page = ScannedPage { number: 1, format: PageFormat::Png, bytes: std::fs::read(path).unwrap(), dpi: 150 };
+        let after = AfterScan { auto_rotate: true, split: true, deskew: true };
+        let out = process_page(page, &after);
+        for (i, (p, notes)) in out.iter().enumerate() {
+            let (w, h) = size_of(p);
+            eprintln!(
+                "page {}: {w} x {h}, split {}, skew {:?}, turns {:?}",
+                i + 1,
+                notes.split,
+                notes.skew,
+                notes.orientation.as_ref().map(|o| o.turns)
+            );
+            std::fs::write(format!("{dir}/{prefix}{}.png", i + 1), &p.bytes).unwrap();
+        }
     }
 
     #[cfg(not(windows))]
