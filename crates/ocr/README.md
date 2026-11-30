@@ -63,6 +63,15 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   Every geometric step composes one exact affine `InverseTransform`, and callers map every
   word box back to the original raster before placing it. The heuristics are conservative and
   panic-free: too small to judge, blank, or no clear winner is a no-op, never a guess.
+- **Page orientation from text lines** (`orientation`): `detect_orientation_gray` tells 0/90/180/270
+  from a grayscale page without OCR — empty rows between lines in 16 strips pick the axis (robust
+  to a few degrees of skew), ink above versus below each line's x-height core picks up from down —
+  and `rotate_pixels` turns a raster exactly. Create ▸ Scanner's Auto-rotate turns scanned pages
+  upright with it, and the orientation preprocessing step tries it before its projection-profile
+  fallback. Unclear pages (photos, little text, all capitals) are "don't know", never a guess.
+- **Tilted scans** (`scan_pages`): `detect_skew` a page's text-line angle (±5°, shear-scored row
+  profiles, 0.05° steps) and `deskew` straightens it with the paper colour in the corners. Create
+  ▸ Scanner's Deskew pages uses them. No curve (page bow) correction.
 - **Searchable output preserves Unicode without display fonts.** The engine uses empty
   Type3 character programs and `/ToUnicode` maps for non-WinAnsi words, leaving the scan
   unchanged. WinAnsi words use `/PCHelv`; the `/OCR` layer is fitted to each word's box.

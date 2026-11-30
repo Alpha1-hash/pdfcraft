@@ -68,7 +68,10 @@ pub fn preprocess(image: OcrImage, source_dpi: f32, options: &PreprocessOptions)
     // (b) Orientation: turn 90/180/270 scans upright (opt-in, skipped for small images).
     if options.auto_rotate {
         let (w, h) = (current.width, current.height);
-        let turns = detect_orientation(&current);
+        // The line-shape detector (`orientation`) first; its "don't know" falls back to the projection-profile one.
+        let gray = grayscale(&current);
+        let guess = crate::orientation::detect_orientation_gray(&gray, w, h);
+        let turns = if guess.sure { guess.turns } else { detect_orientation(&current) };
         if turns != 0 {
             current = rotate_quarter_turns(&current, turns);
             inverse = compose(&inverse, &inverse_quarter_turns(turns, w, h));

@@ -23,8 +23,10 @@
 pub mod confidence;
 pub mod merge;
 mod ocrs;
+pub mod orientation;
 mod pitch;
 pub mod preprocess;
+pub mod scan_pages;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tesseract;
 mod tiles;
@@ -34,6 +36,7 @@ pub use merge::{MergeStrategy, StrategyOutcome, mean_confidence, recognize_with_
 pub use ocrs::{
     ALPHABET, DETECTION_MODEL, DETECTION_MODEL_SHA256, LANGUAGES, Models, Ocr, OcrsRecognizer, RECOGNITION_MODEL, RECOGNITION_MODEL_SHA256,
 };
+pub use orientation::{OrientationGuess, detect_orientation_gray, rotate_pixels};
 
 pub use pdfcraft_fonts::TextPlan;
 pub use pdfcraft_fonts::helvetica_width;

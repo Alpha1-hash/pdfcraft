@@ -36,6 +36,33 @@ pub enum ScanFlow {
     Scanning(ScanRun),
     /// "Scan more pages?" is open over the pages scanned so far.
     Asking(Pages),
+    /// The scan is complete; pages are being turned upright and straightened before the PDF is made.
+    Finishing(Finish),
+}
+
+/// What happens to the pages once the scan is complete (the dialog's checkboxes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AfterScan {
+    /// Turn pages scanned sideways or upside down upright (from their text lines; no OCR needed).
+    pub auto_rotate: bool,
+    /// Straighten pages tilted by a fraction of a degree or more.
+    pub deskew: bool,
+}
+
+/// Pages being turned upright on a worker thread.
+pub struct Finish {
+    events: std::sync::mpsc::Receiver<FinishEvent>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    total: usize,
+    done: usize,
+    after: AfterScan,
+}
+
+enum FinishEvent {
+    /// Pages looked at so far.
+    Done(usize),
+    /// Every page, upright where that could be told (the rest as scanned).
+    Pages(Vec<ScannedPage>),
 }
 
 /// The pages of the scan so far, and how to scan more of them.
@@ -47,11 +74,12 @@ pub struct Pages {
     options: ScanOptions,
     /// Ask "Scan more pages?" after each round (the dialog's checkbox); otherwise the PDF is made at once.
     prompt: bool,
+    after: AfterScan,
 }
 
 impl Pages {
     fn new(device: String, options: ScanOptions, prompt: bool) -> Self {
-        Self { pages: Vec::new(), last_round: 0, device, options, prompt }
+        Self { pages: Vec::new(), last_round: 0, device, options, prompt, after: AfterScan::default() }
     }
 
     /// Fronts of the last round that backs can still be paired with (none after a two-sided or reverse-sides round).
@@ -108,6 +136,10 @@ pub struct ScannerPrefs {
     pub size: String,
     /// "Prompt for scanning more pages".
     pub prompt: bool,
+    /// "Auto-rotate pages" (on unless turned off).
+    pub auto_rotate: bool,
+    /// "Deskew pages" (on unless turned off).
+    pub deskew: bool,
 }
 
 impl Default for ScannerPrefs {
@@ -126,7 +158,14 @@ impl ScannerPrefs {
             dpi: options.dpi,
             size: size_id(options.page_size).into(),
             prompt: true,
+            auto_rotate: true,
+            deskew: true,
         }
+    }
+
+    /// What to do once the scan is complete.
+    pub fn after(&self) -> AfterScan {
+        AfterScan { auto_rotate: self.auto_rotate, deskew: self.deskew }
     }
 
     /// The options these preferences ask for; unknown values fall back to the defaults.
@@ -236,6 +275,7 @@ fn options_of(fields: &DialogFields) -> ScanOptions {
         color: fields.text("color").unwrap_or("color").into(),
         dpi: fields.text("dpi").and_then(|d| d.parse().ok()).unwrap_or(300),
         size: fields.text("size").unwrap_or("auto").into(),
+        ..ScannerPrefs::default()
     }
     .options()
 }
@@ -303,6 +343,9 @@ fn scanner_dialog(ctx: &egui::Context, devices: &[ScanDevice], prefs: &ScannerPr
     fields.set("device", FieldValue::Text(device.cloned().unwrap_or_default()));
     set_fields(&mut fields, &prefs.options());
     fields.set("prompt", FieldValue::Bool(prefs.prompt));
+    let after = prefs.after();
+    fields.set("auto_rotate", FieldValue::Bool(after.auto_rotate));
+    fields.set("deskew", FieldValue::Bool(after.deskew));
     let names: Vec<(String, String)> = devices.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
     HostedParamDialog::new(ctx, SCANNER_DIALOG, fields, move |fields| {
         let known = fields.text("device").and_then(|id| caps.get(id));
@@ -323,6 +366,12 @@ fn scanner_dialog(ctx: &egui::Context, devices: &[ScanDevice], prefs: &ScannerPr
             }),
             Param::new("size", tl!("Page size"), ParamKind::choice(size_options(), Some("auto".into()))),
             Param::new("prompt", tl!("Prompt for scanning more pages"), ParamKind::bool(true)),
+            Param::new("auto_rotate", tl!("Auto-rotate pages"), ParamKind::bool(true)).tooltip(tl!(
+                "Turns pages scanned sideways or upside down upright, judged from their lines of text. Pages it can't judge (photos, very little text) are left as scanned."
+            )),
+            Param::new("deskew", tl!("Deskew pages"), ParamKind::bool(true)).tooltip(tl!(
+                "Straightens each page whose lines of text are tilted (0.2° to 5°), filling the corners with the paper colour. Level pages are left untouched."
+            )),
         ];
         if flatbed
             && !known.as_ref().is_some_and(|c| !c.feeder)
@@ -403,8 +452,15 @@ pub(crate) fn pass(app: &mut PdfCraftApp, ctx: &egui::Context) {
         && let Some((device, options)) = settings(&answer.fields, &devices, &caps)
     {
         let prompt = answer.fields.bool("prompt").unwrap_or(true);
-        app.scanner_prefs = ScannerPrefs { prompt, ..ScannerPrefs::of(Some(device.clone()), &options) };
-        app.start_scan_round(ctx, Pages::new(device, options, prompt), false);
+        let prefs = ScannerPrefs {
+            prompt,
+            auto_rotate: answer.fields.bool("auto_rotate").unwrap_or(true),
+            deskew: answer.fields.bool("deskew").unwrap_or(true),
+            ..ScannerPrefs::of(Some(device.clone()), &options)
+        };
+        let after = prefs.after();
+        app.scanner_prefs = prefs;
+        app.start_scan_round(ctx, Pages { after, ..Pages::new(device, options, prompt) }, false);
     }
     if let Some(result) = app.dialogs.take_by_id::<HostedParamDialog>(dialog_id(MORE_DIALOG)) {
         let answer = match result {
@@ -415,6 +471,91 @@ pub(crate) fn pass(app: &mut PdfCraftApp, ctx: &egui::Context) {
         };
         app.answer_more(ctx, answer);
     }
+}
+
+/// What [`process_page`] found for one output page (for tests and the log).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PageNotes {
+    /// The orientation check, when Auto-rotate was on.
+    pub orientation: Option<pdfcraft_ocr::OrientationGuess>,
+    /// The tilt measured, when Deskew was on.
+    pub skew: Option<pdfcraft_ocr::scan_pages::SkewGuess>,
+}
+
+/// One scanned image made ready for the PDF, in the pipeline's order: turn the page upright (90° steps), then
+/// straighten (deskew) it by its text lines. A page nothing was done to keeps its scanned bytes; changed pages are
+/// re-encoded as PNG. An image that can't be read is kept as scanned. Every decision is logged.
+pub(crate) fn process_page(page: ScannedPage, after: &AfterScan) -> Vec<(ScannedPage, PageNotes)> {
+    use craft_image_codecs::{EncodeOptions, Format, Image, SampleType};
+    use pdfcraft_ocr::scan_pages;
+    let n = page.number;
+    let image = match craft_image_codecs::decode(&page.bytes) {
+        Ok(image) => image,
+        Err(e) => {
+            log::warn!("scan: page {n}: couldn't read it to fix it up, keeping it as scanned: {e}");
+            return vec![(page, PageNotes::default())];
+        }
+    };
+    let image = if image.sample_type() == SampleType::U8 { image } else { image.convert(image.layout(), SampleType::U8) };
+    let layout = image.layout();
+    let c = layout.channels();
+    let (w, h) = (image.width(), image.height());
+    // (pixels, width, height, changed, notes) per output page.
+    let mut parts: Vec<(Vec<u8>, u32, u32, bool, PageNotes)> = Vec::new();
+    let pixels = image.into_data();
+    parts.push((pixels, w, h, false, PageNotes::default()));
+    let count = parts.len();
+    let mut out = Vec::with_capacity(count);
+    for (i, (mut px, mut pw, mut ph, mut changed, mut notes)) in parts.into_iter().enumerate() {
+        let label = if count > 1 { format!("{n}{}", if i == 0 { " (left)" } else { " (right)" }) } else { n.to_string() };
+        if after.auto_rotate {
+            let guess = pdfcraft_ocr::detect_orientation_gray(&scan_pages::to_gray(&px, c), pw, ph);
+            log::debug!(
+                "scan: page {label}: orientation {} (turning {}° clockwise; empty-row share {:.2} / {:.2} turned, ascender ratio {:.2}, {} lines)",
+                if guess.sure { "found" } else { "unclear, left as scanned" },
+                guess.turns * 90,
+                guess.gaps[0],
+                guess.gaps[1],
+                guess.ascender_ratio,
+                guess.lines
+            );
+            if guess.turns != 0 {
+                (px, pw, ph) = pdfcraft_ocr::rotate_pixels(&px, pw, ph, c, guess.turns);
+                changed = true;
+            }
+            notes.orientation = Some(guess);
+        }
+        if after.deskew {
+            let skew = scan_pages::detect_skew(&scan_pages::to_gray(&px, c), pw, ph);
+            if skew.skewed {
+                log::debug!("scan: page {label}: tilted {:.2}° (score gain {:.3}); straightened", skew.degrees, skew.gain);
+                let fill = scan_pages::background(&px, c);
+                px = scan_pages::deskew(&px, pw, ph, c, skew.degrees, &fill);
+                changed = true;
+            } else {
+                log::debug!("scan: page {label}: level enough ({:.2}°, score gain {:.3}); left as is", skew.degrees, skew.gain);
+            }
+            notes.skew = Some(skew);
+        }
+        if !changed {
+            out.push((ScannedPage { bytes: page.bytes.clone(), ..page.clone() }, notes));
+            continue;
+        }
+        let encoded = Image::from_u8(pw, ph, layout, px).and_then(|img| craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()));
+        match encoded {
+            Ok(bytes) => out.push((ScannedPage { format: pdfcraft_scan::PageFormat::Png, bytes, ..page.clone() }, notes)),
+            Err(e) => {
+                log::warn!("scan: page {label}: couldn't write the fixed page, keeping the scan as it was: {e}");
+                return vec![(page, PageNotes::default())];
+            }
+        }
+    }
+    out
+}
+
+/// Whether anything is done to the pages between the scan and the PDF.
+fn fixes_pages(after: &AfterScan) -> bool {
+    after.auto_rotate || after.deskew
 }
 
 impl PdfCraftApp {
@@ -446,17 +587,36 @@ impl PdfCraftApp {
         self.show_scan_progress();
     }
 
-    /// Stop the running round. Its pages are dropped; earlier rounds' pages stay.
+    /// The scan card's Cancel. While scanning: stop the round (its pages are dropped; earlier rounds' pages stay).
+    /// While pages are being fixed up: stop that (the rest stay as scanned).
     pub fn cancel_scan(&mut self) {
-        if let Some(ScanFlow::Scanning(run)) = &mut self.scan_flow {
-            run.job.cancel();
-            run.cancelling = true;
+        match &mut self.scan_flow {
+            Some(ScanFlow::Scanning(run)) => {
+                run.job.cancel();
+                run.cancelling = true;
+            }
+            Some(ScanFlow::Finishing(finish)) => finish.cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+            _ => {}
         }
         self.show_scan_progress();
     }
 
     /// Puts the scan's state on its progress card.
     fn show_scan_progress(&mut self) {
+        if let Some(ScanFlow::Finishing(f)) = &self.scan_flow {
+            let cancelling = f.cancel.load(std::sync::atomic::Ordering::Relaxed);
+            let label = if cancelling {
+                tl!("Cancelling…").to_string()
+            } else {
+                crate::i18n::fmt(
+                    tl!("Fixing up scanned pages… {done} of {total}"),
+                    &[("done", &f.done.min(f.total).to_string()), ("total", &f.total.to_string())],
+                )
+            };
+            let fraction = if f.total == 0 { 0.0 } else { f.done as f32 / f.total as f32 };
+            notices::set_progress(self, ProgressKey::Scan, ProgressNotice { label, fraction, cancellable: !cancelling });
+            return;
+        }
         let Some(ScanFlow::Scanning(run)) = &self.scan_flow else { return };
         let label = if run.cancelling {
             tl!("Cancelling…").to_string()
@@ -486,6 +646,7 @@ impl PdfCraftApp {
                 }
             },
             Some(ScanFlow::Scanning(run)) => self.poll_scanning(ctx, run),
+            Some(ScanFlow::Finishing(finish)) => self.poll_finishing(ctx, finish),
             Some(flow) => self.scan_flow = Some(flow),
         }
     }
@@ -569,7 +730,7 @@ impl PdfCraftApp {
             return;
         }
         if !kept.prompt {
-            self.create_from_scanned(kept.pages);
+            self.create_from_scanned(ctx, kept.pages, kept.after);
             return;
         }
         let why = if kept.options.source == PaperSource::Flatbed {
@@ -590,13 +751,76 @@ impl PdfCraftApp {
         match answer {
             MoreAnswer::More => self.start_scan_round(ctx, kept, false),
             MoreAnswer::ReverseSides => self.start_scan_round(ctx, kept, true),
-            MoreAnswer::Done => self.create_from_scanned(kept.pages),
+            MoreAnswer::Done => self.create_from_scanned(ctx, kept.pages, kept.after),
             MoreAnswer::Discard => self.notify_tr("Scanned pages discarded"),
         }
     }
 
+    /// The scan is complete: fix up the pages if asked (on a worker thread, progress on the scan card), then make
+    /// the document.
+    fn create_from_scanned(&mut self, ctx: &egui::Context, pages: Vec<ScannedPage>, after: AfterScan) {
+        if !fixes_pages(&after) {
+            self.build_scan_pdf(ctx, pages, &after);
+            return;
+        }
+        let job = after.clone();
+        let (tx, events) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let total = pages.len();
+        let (stop, wake) = (cancel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut out = Vec::with_capacity(pages.len());
+            for (i, page) in pages.into_iter().enumerate() {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    out.push(page);
+                    continue;
+                }
+                out.extend(process_page(page, &job).into_iter().map(|(page, _)| page));
+                let _ = tx.send(FinishEvent::Done(i + 1));
+                wake.request_repaint();
+            }
+            let _ = tx.send(FinishEvent::Pages(out));
+            wake.request_repaint();
+        });
+        self.scan_flow = Some(ScanFlow::Finishing(Finish { events, cancel, total, done: 0, after }));
+        self.show_scan_progress();
+    }
+
+    fn poll_finishing(&mut self, ctx: &egui::Context, mut finish: Finish) {
+        let mut moved = false;
+        loop {
+            match finish.events.try_recv() {
+                Ok(FinishEvent::Done(n)) => {
+                    finish.done = n;
+                    moved = true;
+                }
+                Ok(FinishEvent::Pages(pages)) => {
+                    notices::end_progress(self, ProgressKey::Scan);
+                    let after = finish.after;
+                    if finish.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.notify_tr("Page fixing stopped; the remaining pages are as scanned");
+                    }
+                    self.build_scan_pdf(ctx, pages, &after);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker died (it never should): nothing to make.
+                    notices::end_progress(self, ProgressKey::Scan);
+                    self.notify_tr("Couldn't fix up the scanned pages");
+                    return;
+                }
+            }
+        }
+        self.scan_flow = Some(ScanFlow::Finishing(finish));
+        if moved {
+            self.show_scan_progress();
+        }
+    }
+
     /// One new document from every page scanned, in order, sized by the scanner's resolution.
-    fn create_from_scanned(&mut self, pages: Vec<ScannedPage>) {
+    fn build_scan_pdf(&mut self, _ctx: &egui::Context, pages: Vec<ScannedPage>, after: &AfterScan) {
+        let _ = after;
         let dpi = pages.first().map_or(300, |p| p.dpi).clamp(1, 4800);
         let pages = pages.into_iter().zip(1..).map(|(page, number)| ScannedPage { number, ..page }).collect();
         self.create_images_named("Scan.pdf", pdfcraft_scan::into_image_inputs(pages), pdfcraft_engine::ImageResolution::Dpi(f64::from(dpi)));
@@ -686,12 +910,14 @@ mod tests {
         assert_eq!(unlisted, [150, 400, 600]);
         assert!(labels.contains(&("600".into(), "600 DPI (not listed by driver)".into())), "{labels:?}");
         assert!(labels.contains(&("300".into(), "300 DPI".into())));
+        // Chosen, 600 is asked for as is.
         let mut fields = DialogFields::new();
         set_fields(&mut fields, &ScanOptions { dpi: 600, ..ScanOptions::default() });
         assert!(!clamp_fields(&mut fields, &brother));
         let caps = CapabilityCache::default();
         caps.insert("a", brother.clone());
         assert_eq!(settings(&fields, &devices(), &caps).unwrap().1.dpi, 600);
+        // Nothing is marked before the scanner has answered, or for a scanner that lists them.
         assert!(dpi_options(None, None).1.is_empty());
         assert!(dpi_options(Some(&DeviceCapabilities { dpis: vec![100, 150, 200, 300, 400, 600], ..brother }), None).1.is_empty());
     }
@@ -743,6 +969,7 @@ mod tests {
         set_fields(&mut fields, &ScanOptions { source: PaperSource::Duplex, color: ColorMode::BlackWhite, dpi: 600, ..ScanOptions::default() });
         assert_eq!((fields.text("source"), fields.text("sides")), (Some("feeder"), Some("both")));
         assert!(clamp_fields(&mut fields, &caps));
+        // 600 isn't listed by this driver but is a standard resolution: kept, and asked for exactly.
         assert_eq!(
             (fields.text("source"), fields.text("sides"), fields.text("color"), fields.text("dpi")),
             (Some("auto"), Some("front"), Some("color"), Some("600"))
@@ -767,7 +994,8 @@ mod tests {
         app.scanner_prefs.dpi = 1200;
         restored.apply_settings(&app.settings_snapshot());
         assert_eq!(restored.scanner_prefs.options().dpi, 1200);
-        let odd = ScannerPrefs { device: None, source: "?".into(), color: "?".into(), dpi: 7, size: "?".into(), prompt: false };
+        let odd =
+            ScannerPrefs { device: None, source: "?".into(), color: "?".into(), dpi: 7, size: "?".into(), prompt: false, ..ScannerPrefs::default() };
         assert_eq!(odd.options(), ScanOptions::default());
     }
 
@@ -846,6 +1074,137 @@ mod tests {
         app.finish_scan_round(&ctx, pages, vec![page(1, 150), page(2, 150)], false, Ok(()));
         assert!(app.scan_flow.is_none());
         assert_eq!(app.session.docs()[0].info.pages.len(), 2);
+    }
+
+    /// A page of block "text" (x-height 10 px, ascenders twice as common as descenders), 100 dpi, as a gray PNG
+    /// turned `turns` quarter turns clockwise, as a scanner would deliver it.
+    fn text_scan(number: u32, turns: u32) -> ScannedPage {
+        let (w, h) = (827u32, 1169u32);
+        let mut g = vec![255u8; (w * h) as usize];
+        let mut fill = |x0: u32, y0: u32, fw: u32, fh: u32| {
+            for y in y0..(y0 + fh).min(h) {
+                for x in x0..(x0 + fw).min(w) {
+                    g[(y * w + x) as usize] = 20;
+                }
+            }
+        };
+        let mut seed = 0x2545_f491_u64 + u64::from(number);
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for line in 0..40u32 {
+            let base = 100 + line * 24;
+            let mut x = 80u32;
+            while x < 740 {
+                for _ in 0..rnd(6) + 2 {
+                    let lw = rnd(4) as u32 + 4;
+                    match rnd(6) {
+                        0 | 1 => fill(x, base - 16, 2, 16),
+                        2 => fill(x, base - 10, 2, 15),
+                        _ => {}
+                    }
+                    fill(x, base - 10, lw, 2);
+                    fill(x, base - 2, lw, 2);
+                    fill(x + lw - 2, base - 10, 2, 10);
+                    x += lw + 2;
+                }
+                x += 7;
+            }
+        }
+        let (px, rw, rh) = pdfcraft_ocr::rotate_pixels(&g, w, h, 1, turns);
+        let img = craft_image_codecs::Image::from_u8(rw, rh, craft_image_codecs::ChannelLayout::Gray, px).unwrap();
+        let bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        ScannedPage { number, format: PageFormat::Png, bytes, dpi: 100 }
+    }
+
+    fn size_of(page: &ScannedPage) -> (u32, u32) {
+        let img = craft_image_codecs::decode(&page.bytes).unwrap();
+        (img.width(), img.height())
+    }
+
+    fn upright_page(page: ScannedPage) -> (ScannedPage, Option<pdfcraft_ocr::OrientationGuess>) {
+        let mut out = process_page(page, &AfterScan { auto_rotate: true, ..AfterScan::default() });
+        assert_eq!(out.len(), 1);
+        let (page, notes) = out.remove(0);
+        (page, notes.orientation)
+    }
+
+    #[test]
+    fn pages_scanned_sideways_or_upside_down_are_turned_upright() {
+        for scanned in 0..4u32 {
+            let (page, guess) = upright_page(text_scan(1, scanned));
+            let guess = guess.unwrap();
+            assert_eq!(guess.turns, (4 - scanned) % 4, "scanned turned {scanned}: {guess:?}");
+            assert_eq!(size_of(&page), (827, 1169), "portrait again");
+            assert_eq!(page.dpi, 100);
+            // Upright, it is the page as written.
+            let upright =
+                craft_image_codecs::decode(&page.bytes).unwrap().convert(craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8);
+            let original = craft_image_codecs::decode(&text_scan(1, 0).bytes).unwrap();
+            assert!(upright.data() == original.data(), "scanned turned {scanned}");
+        }
+        // A page it can't judge (blank) and bytes that aren't an image are kept as they are.
+        let blank = page(1, 150);
+        let (kept, guess) = upright_page(blank.clone());
+        assert_eq!((kept.bytes == blank.bytes, guess.map(|g| g.sure)), (true, Some(false)));
+        let junk = ScannedPage { bytes: vec![1, 2, 3], ..blank };
+        assert!(upright_page(junk).1.is_none());
+    }
+
+    fn finish(app: &mut PdfCraftApp, ctx: &egui::Context) {
+        for _ in 0..600 {
+            if !matches!(app.scan_flow, Some(ScanFlow::Finishing(_))) {
+                return;
+            }
+            app.poll_scan(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("auto-rotate never finished");
+    }
+
+    #[test]
+    fn auto_rotate_runs_after_the_scan_and_the_pdf_has_upright_pages() {
+        let ctx = egui::Context::default();
+        let mut app = PdfCraftApp::for_unit_tests();
+        let after = AfterScan { auto_rotate: true, ..AfterScan::default() };
+        let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Feeder) };
+        app.finish_scan_round(&ctx, pages, vec![text_scan(1, 1), text_scan(2, 0), text_scan(3, 3)], false, Ok(()));
+        assert!(matches!(app.scan_flow, Some(ScanFlow::Finishing(_))), "turning pages before the PDF is made");
+        finish(&mut app, &ctx);
+        let docs = app.session.docs();
+        assert_eq!(docs.len(), 1);
+        for (i, p) in docs[0].info.pages.iter().enumerate() {
+            // 827 x 1169 px at 100 dpi is 595.4 x 841.7 pt: portrait, as written.
+            assert!(p.height > p.width, "page {} is {} x {}", i + 1, p.width, p.height);
+        }
+    }
+
+    #[test]
+    fn cancelling_auto_rotate_keeps_the_pages() {
+        let ctx = egui::Context::default();
+        let mut app = PdfCraftApp::for_unit_tests();
+        let after = AfterScan { auto_rotate: true, ..AfterScan::default() };
+        let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Feeder) };
+        app.finish_scan_round(&ctx, pages, vec![text_scan(1, 1), text_scan(2, 1), text_scan(3, 1)], false, Ok(()));
+        app.cancel_scan();
+        finish(&mut app, &ctx);
+        assert_eq!(app.session.docs()[0].info.pages.len(), 3);
+    }
+
+    #[test]
+    fn auto_rotate_and_deskew_are_remembered() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        assert!(app.scanner_prefs.auto_rotate && app.scanner_prefs.deskew, "auto-rotate and deskew on by default");
+        app.scanner_prefs.auto_rotate = false;
+        app.scanner_prefs.deskew = false;
+        let mut restored = PdfCraftApp::for_unit_tests();
+        restored.apply_settings(&app.settings_snapshot());
+        assert_eq!(restored.scanner_prefs.after(), AfterScan { auto_rotate: false, deskew: false });
+        // Preferences saved before these existed keep the defaults.
+        let old: ScannerPrefs =
+            serde_json::from_str(r#"{"device":"d","source":"feeder","color":"gray","dpi":200,"size":"a4","prompt":true}"#).unwrap();
+        assert_eq!(old.after(), AfterScan { auto_rotate: true, deskew: true });
     }
 
     #[cfg(not(windows))]
