@@ -209,6 +209,8 @@ pub struct OcrRun {
     /// The dialog promised an editable document: the result goes to the OCR Verify screen
     /// (whose Accept produces the editable document), not to an invisible layer.
     pub editable: bool,
+    /// Started by Create ▸ Scanner's "Make Searchable": its progress is on the scan's card, whose Cancel stops it.
+    pub scan: bool,
     /// The web build reads the pages in Web Workers, pumped by [`PdfCraftApp::poll_ocr`].
     #[cfg(target_arch = "wasm32")]
     pub web: Option<crate::ocr_web::Pages>,
@@ -555,7 +557,7 @@ impl PdfCraftApp {
             OcrPages::Range => (d.from.saturating_sub(1)..d.to).collect(),
         };
         let settings = d.settings();
-        self.start_ocr_pages(ctx, id, &pages, settings, false);
+        self.start_ocr_pages(ctx, id, &pages, settings, false, false);
         Ok(())
     }
 
@@ -582,7 +584,7 @@ impl PdfCraftApp {
         // a page with real text and a background picture is left alone.
         settings.skip_text_pages = true;
         settings.native_text_only = true;
-        self.start_ocr_pages(ctx, scan.doc, &[scan.page], settings, true);
+        self.start_ocr_pages(ctx, scan.doc, &[scan.page], settings, true, false);
     }
 
     /// Edit found a scan but no engine can read it. The page is set aside until one can (rather
@@ -654,7 +656,12 @@ impl PdfCraftApp {
     }
 
     /// Recognize `pages` (0-based; empty = all) of document `id` in the background.
-    fn start_ocr_pages(&mut self, ctx: &egui::Context, id: DocId, pages: &[usize], settings: OcrSettings, automatic: bool) {
+    /// Make a document Create ▸ Scanner has just made searchable: every page, with progress on the scan's card.
+    pub(crate) fn start_scan_ocr(&mut self, ctx: &egui::Context, id: DocId, settings: OcrSettings) {
+        self.start_ocr_pages(ctx, id, &[], settings, false, true);
+    }
+
+    fn start_ocr_pages(&mut self, ctx: &egui::Context, id: DocId, pages: &[usize], settings: OcrSettings, automatic: bool, scan: bool) {
         // What an automatic run's result must still fit when it arrives (see `AutoOcr`).
         let auto = if automatic {
             pages.first().map(|&page| AutoOcr { page, generation: self.session.get(id).map_or(0, |d| d.edit_generation()) })
@@ -669,11 +676,11 @@ impl PdfCraftApp {
         #[cfg(target_arch = "wasm32")]
         {
             let web = Some(crate::ocr_web::Pages::new(job.steps()));
-            self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable, web, web_result: None });
+            self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable, scan, web, web_result: None });
             self.poll_ocr(ctx);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.run_ocr_job(ctx, id, job, settings, count, guard, auto, editable);
+        self.run_ocr_job(ctx, id, job, settings, count, guard, auto, editable, scan);
     }
 
     /// Reads the pages on the host's job queue. A cancel keeps the pages read so far, so the
@@ -690,6 +697,7 @@ impl PdfCraftApp {
         guard: OcrGuard,
         auto: Option<AutoOcr>,
         editable: bool,
+        scan: bool,
     ) {
         let reading = count.clone();
         let wake = self.wake.clone();
@@ -707,7 +715,7 @@ impl PdfCraftApp {
                 })
             })
         });
-        self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable });
+        self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable, scan });
         self.poll_ocr(ctx);
     }
 
@@ -980,6 +988,8 @@ impl PdfCraftApp {
     fn poll_ocr_run(&mut self, ctx: &egui::Context) {
         let Some(run) = self.ocr_run.as_ref() else { return };
         let (doc, count, auto, guard, editable) = (run.doc, run.count.clone(), run.automatic, run.guard.clone(), run.editable);
+        let key = if run.scan { ProgressKey::Scan } else { ProgressKey::Ocr };
+        let scan = run.scan;
         let automatic = auto.is_some();
         // The result of a run Edit started waits while Read mode or a dialog is up: nothing may change
         // the document beneath them, and the run may have been started before they appeared. It stays
@@ -993,16 +1003,14 @@ impl PdfCraftApp {
         let finished = self.ocr_runs.try_recv().map(|f| f.result);
         let Some(result) = finished else {
             if !automatic && let Some((done, total)) = count.take_change() {
-                let label = crate::i18n::fmt(
-                    tl!("Recognizing text… page {d} of {t}"),
-                    &[("d", &(done + 1).min(total.max(1)).to_string()), ("t", &total.max(1).to_string())],
-                );
-                notices::set_progress(self, ProgressKey::Ocr, ProgressNotice { label, fraction: ocr_fraction(done, total), cancellable: true });
+                let text = if scan { tl!("Making the scan searchable… page {d} of {t}") } else { tl!("Recognizing text… page {d} of {t}") };
+                let label = crate::i18n::fmt(text, &[("d", &(done + 1).min(total.max(1)).to_string()), ("t", &total.max(1).to_string())]);
+                notices::set_progress(self, key, ProgressNotice { label, fraction: ocr_fraction(done, total), cancellable: true });
             }
             return;
         };
         if !automatic {
-            notices::end_progress(self, ProgressKey::Ocr);
+            notices::end_progress(self, key);
         }
         self.ocr_run = None;
         self.land_ocr(ctx, doc, guard, auto, editable, result);
@@ -1259,6 +1267,7 @@ mod tests {
             guard: app.session.ocr_guard(doc).unwrap(),
             automatic: automatic.then_some(AutoOcr { page: 0, generation }),
             editable,
+            scan: false,
         }
     }
 

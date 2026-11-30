@@ -576,7 +576,31 @@ fn tesseract_unavailable() -> String {
 /// Why the ocrs engine cannot run, in the end-user wording the UI catalogs translate (the
 /// same text as [`pdfcraft_ocr::OcrError::NoModels`]: no developer commands in front of users).
 fn models_missing() -> String {
-    pdfcraft_ocr::OcrError::NoModels.to_string()
+    let base = pdfcraft_ocr::OcrError::NoModels.to_string();
+    // Off the web, name the exact folders searched, so a misplaced models folder is easy to spot.
+    #[cfg(not(target_arch = "wasm32"))]
+    let base = {
+        let dirs: Vec<String> = pdfcraft_ocr::Models::search_dirs().iter().map(|d| clean_path(d).display().to_string()).collect();
+        format!("{base}; looked in: {}", dirs.join(", "))
+    };
+    base
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// `path` with `.` and `dir/..` steps folded away, without touching the disk (the folders needn't exist).
+fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Whether recognition can run at all: the ocrs models are installed, or (off the web) a
@@ -1295,6 +1319,18 @@ fn open_file(name: &str, bytes: Arc<Vec<u8>>, password: Option<&str>, javascript
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_missing_models_message_names_every_folder_searched() {
+        let message = models_missing();
+        assert!(message.starts_with(&pdfcraft_ocr::OcrError::NoModels.to_string()), "{message}");
+        for dir in pdfcraft_ocr::Models::search_dirs() {
+            assert!(message.contains(&clean_path(&dir).display().to_string()), "{} in {message}", dir.display());
+        }
+        assert!(!message.contains(".."), "{message}");
+        assert_eq!(clean_path(std::path::Path::new("/a/b/../c/./d")), std::path::Path::new("/a/c/d"));
+    }
+
     use super::*;
     use crate::export;
 

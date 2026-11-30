@@ -243,11 +243,14 @@ impl PdfCraftApp {
     }
 
     /// One new document called `name` from `images`, one page each (Create ▸ Images and Create ▸ Scanner).
-    pub(crate) fn create_images_named(&mut self, name: &str, images: Vec<(String, Vec<u8>)>, resolution: pdfcraft_engine::ImageResolution) {
+    /// Returns whether the document was made (it is then the active one).
+    pub(crate) fn create_images_named(&mut self, name: &str, images: Vec<(String, Vec<u8>)>, resolution: pdfcraft_engine::ImageResolution) -> bool {
         let created = self.session.create_from_images_with_resolution(&images, resolution).map_err(|e| e.to_string());
         if let Err(e) = created.and_then(|bytes| self.open_new_document(name, bytes)) {
             self.notify_fmt("Couldn't create a PDF: {e}", &[("e", &e.to_string())]);
+            return false;
         }
+        true
     }
 
     /// Reduce File Size: write a compacted copy with images downsampled (the open document is

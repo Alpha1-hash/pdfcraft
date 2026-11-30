@@ -15,6 +15,8 @@ use pdfcraft_scan::{
 };
 use serde::{Deserialize, Serialize};
 
+use pdfcraft_engine::ocr::{OcrSettings, OutputMode};
+
 use crate::PdfCraftApp;
 use crate::notices::{self, ProgressKey, ProgressNotice};
 
@@ -49,6 +51,10 @@ pub struct AfterScan {
     pub split: bool,
     /// Straighten pages tilted by a fraction of a degree or more.
     pub deskew: bool,
+    /// Make Searchable (Run OCR): the existing Recognize Text engine adds its invisible text layer.
+    pub ocr: bool,
+    /// The OCR language (a code of `pdfcraft_ocr::LANGUAGES`).
+    pub language: String,
 }
 
 /// Pages being turned upright on a worker thread.
@@ -144,6 +150,10 @@ pub struct ScannerPrefs {
     pub split: bool,
     /// "Deskew pages" (on unless turned off).
     pub deskew: bool,
+    /// "Make Searchable (Run OCR)".
+    pub ocr: bool,
+    /// The OCR language.
+    pub language: String,
 }
 
 impl Default for ScannerPrefs {
@@ -165,12 +175,16 @@ impl ScannerPrefs {
             auto_rotate: true,
             split: false,
             deskew: true,
+            ocr: false,
+            language: "en".into(),
         }
     }
 
-    /// What to do once the scan is complete.
+    /// What to do once the scan is complete; an unknown language is the first one OCR reads.
     pub fn after(&self) -> AfterScan {
-        AfterScan { auto_rotate: self.auto_rotate, split: self.split, deskew: self.deskew }
+        let languages = pdfcraft_ocr::LANGUAGES;
+        let language = languages.iter().find(|(code, _)| *code == self.language).or(languages.first()).map_or("en", |(code, _)| *code);
+        AfterScan { auto_rotate: self.auto_rotate, split: self.split, deskew: self.deskew, ocr: self.ocr, language: language.into() }
     }
 
     /// The options these preferences ask for; unknown values fall back to the defaults.
@@ -342,7 +356,14 @@ fn settings(fields: &DialogFields, devices: &[ScanDevice], caps: &CapabilityCach
 }
 
 /// The scanner dialog over `devices`, starting from `prefs`.
-fn scanner_dialog(ctx: &egui::Context, devices: &[ScanDevice], prefs: &ScannerPrefs, caps: CapabilityCache) -> HostedParamDialog {
+/// `ocr_unavailable` says why Make Searchable can't run (no OCR models or engine), if it can't.
+fn scanner_dialog(
+    ctx: &egui::Context,
+    devices: &[ScanDevice],
+    prefs: &ScannerPrefs,
+    caps: CapabilityCache,
+    ocr_unavailable: Option<String>,
+) -> HostedParamDialog {
     let mut fields = DialogFields::new();
     let device = prefs.device.as_ref().filter(|id| devices.iter().any(|d| &d.id == *id)).or(devices.first().map(|d| &d.id));
     fields.set("device", FieldValue::Text(device.cloned().unwrap_or_default()));
@@ -352,6 +373,8 @@ fn scanner_dialog(ctx: &egui::Context, devices: &[ScanDevice], prefs: &ScannerPr
     fields.set("auto_rotate", FieldValue::Bool(after.auto_rotate));
     fields.set("split", FieldValue::Bool(after.split));
     fields.set("deskew", FieldValue::Bool(after.deskew));
+    fields.set("ocr", FieldValue::Bool(after.ocr && ocr_unavailable.is_none()));
+    fields.set("language", FieldValue::Text(after.language));
     let names: Vec<(String, String)> = devices.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
     HostedParamDialog::new(ctx, SCANNER_DIALOG, fields, move |fields| {
         let known = fields.text("device").and_then(|id| caps.get(id));
@@ -381,6 +404,8 @@ fn scanner_dialog(ctx: &egui::Context, devices: &[ScanDevice], prefs: &ScannerPr
             Param::new("deskew", tl!("Deskew pages"), ParamKind::bool(true)).tooltip(tl!(
                 "Straightens each page whose lines of text are tilted (0.2° to 5°), filling the corners with the paper colour. Level pages are left untouched."
             )),
+            ocr_param(ocr_unavailable.as_deref()),
+            Param::new("language", tl!("OCR language"), ParamKind::choice(ocr_languages(), None)).enabled_when("ocr", true),
         ];
         if flatbed
             && !known.as_ref().is_some_and(|c| !c.feeder)
@@ -426,6 +451,21 @@ fn dpi_options(caps: Option<&DeviceCapabilities>, current: Option<u32>) -> (Vec<
     (options, unlisted)
 }
 
+/// The "Make Searchable (Run OCR)" checkbox, unavailable with the reason when OCR can't run.
+fn ocr_param(unavailable: Option<&str>) -> Param {
+    let row = Param::new("ocr", tl!("Make Searchable (Run OCR)"), ParamKind::bool(false));
+    match unavailable {
+        Some(why) => row.disabled().tooltip(why.to_string()),
+        None => {
+            row.tooltip(tl!("Recognizes the text after scanning and adds it invisibly over each page, so the PDF can be searched and copied from."))
+        }
+    }
+}
+
+fn ocr_languages() -> Vec<(String, Label)> {
+    pdfcraft_ocr::LANGUAGES.iter().map(|(code, name)| ((*code).to_string(), tl!(*name).into())).collect()
+}
+
 /// "Scan more pages?" (Acrobat's wording) over `count` pages so far; `reverse` says why Scan Reverse Sides can't be
 /// used, if it can't.
 fn more_dialog(ctx: &egui::Context, count: usize, feeder: bool, reverse: Option<&'static str>) -> HostedParamDialog {
@@ -466,6 +506,8 @@ pub(crate) fn pass(app: &mut PdfCraftApp, ctx: &egui::Context) {
             auto_rotate: answer.fields.bool("auto_rotate").unwrap_or(true),
             split: answer.fields.bool("split").unwrap_or(false),
             deskew: answer.fields.bool("deskew").unwrap_or(true),
+            ocr: answer.fields.bool("ocr").unwrap_or(false),
+            language: answer.fields.text("language").unwrap_or("en").into(),
             ..ScannerPrefs::of(Some(device.clone()), &options)
         };
         let after = prefs.after();
@@ -632,7 +674,8 @@ impl PdfCraftApp {
     }
 
     /// The scan card's Cancel. While scanning: stop the round (its pages are dropped; earlier rounds' pages stay).
-    /// While pages are being fixed up: stop that (the rest stay as scanned).
+    /// While turning pages upright: stop that (the rest stay as scanned, and no OCR follows). While making the new
+    /// document searchable: stop recognition (the pages read so far keep their text).
     pub fn cancel_scan(&mut self) {
         match &mut self.scan_flow {
             Some(ScanFlow::Scanning(run)) => {
@@ -640,6 +683,7 @@ impl PdfCraftApp {
                 run.cancelling = true;
             }
             Some(ScanFlow::Finishing(finish)) => finish.cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+            None if self.ocr_run.as_ref().is_some_and(|r| r.scan) => self.cancel_ocr(),
             _ => {}
         }
         self.show_scan_progress();
@@ -684,7 +728,9 @@ impl PdfCraftApp {
                 Some(Ok(devices)) => {
                     let wake = ctx.clone();
                     let caps = pdfcraft_scan::spawn_capabilities(devices.iter().map(|d| d.id.clone()).collect(), move || wake.request_repaint());
-                    let dialog = scanner_dialog(ctx, &devices, &self.scanner_prefs, caps.clone());
+                    let engine = self.ocr_draft.settings().engine;
+                    let ocr_unavailable = pdfcraft_engine::ocr::engine_unavailable_reason(engine);
+                    let dialog = scanner_dialog(ctx, &devices, &self.scanner_prefs, caps.clone(), ocr_unavailable);
                     crate::dialogs::host::open(self, dialog);
                     self.scan_flow = Some(ScanFlow::Choosing { devices, caps });
                 }
@@ -800,8 +846,8 @@ impl PdfCraftApp {
         }
     }
 
-    /// The scan is complete: fix up the pages if asked (on a worker thread, progress on the scan card), then make
-    /// the document.
+    /// The scan is complete: turn the pages upright first if asked (on a worker thread, progress on the scan card),
+    /// then make the document and, if asked, make it searchable.
     fn create_from_scanned(&mut self, ctx: &egui::Context, pages: Vec<ScannedPage>, after: AfterScan) {
         if !fixes_pages(&after) {
             self.build_scan_pdf(ctx, pages, &after);
@@ -840,9 +886,10 @@ impl PdfCraftApp {
                 }
                 Ok(FinishEvent::Pages(pages)) => {
                     notices::end_progress(self, ProgressKey::Scan);
-                    let after = finish.after;
+                    let mut after = finish.after;
                     if finish.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         self.notify_tr("Page fixing stopped; the remaining pages are as scanned");
+                        after.ocr = false;
                     }
                     self.build_scan_pdf(ctx, pages, &after);
                     return;
@@ -862,12 +909,41 @@ impl PdfCraftApp {
         }
     }
 
-    /// One new document from every page scanned, in order, sized by the scanner's resolution.
-    fn build_scan_pdf(&mut self, _ctx: &egui::Context, pages: Vec<ScannedPage>, after: &AfterScan) {
-        let _ = after;
+    /// One new document from every page scanned, in order, sized by the scanner's resolution; then OCR if asked.
+    fn build_scan_pdf(&mut self, ctx: &egui::Context, pages: Vec<ScannedPage>, after: &AfterScan) {
         let dpi = pages.first().map_or(300, |p| p.dpi).clamp(1, 4800);
         let pages = pages.into_iter().zip(1..).map(|(page, number)| ScannedPage { number, ..page }).collect();
-        self.create_images_named("Scan.pdf", pdfcraft_scan::into_image_inputs(pages), pdfcraft_engine::ImageResolution::Dpi(f64::from(dpi)));
+        let made =
+            self.create_images_named("Scan.pdf", pdfcraft_scan::into_image_inputs(pages), pdfcraft_engine::ImageResolution::Dpi(f64::from(dpi)));
+        if made && after.ocr {
+            self.make_scan_searchable(ctx, &after.language);
+        }
+    }
+
+    /// Make Searchable: the Recognize Text engine (the user's engine choice there) reads every page of the new
+    /// document and adds its invisible text layer, as Scan & OCR ▸ Recognize Text would.
+    fn make_scan_searchable(&mut self, ctx: &egui::Context, language: &str) {
+        let Some((_, id)) = self.active_ids() else { return };
+        let settings = OcrSettings {
+            language: language.into(),
+            output_mode: OutputMode::Searchable,
+            // Already upright when Auto-rotate was on; otherwise the page stays as scanned, as asked.
+            auto_rotate: false,
+            skip_text_pages: true,
+            force_ocr: false,
+            region: None,
+            ..self.ocr_draft.settings()
+        };
+        if let Some(why) = pdfcraft_engine::ocr::engine_unavailable_reason(settings.engine) {
+            self.notify_fmt("Couldn't make the scan searchable: {e}", &[("e", &why)]);
+            return;
+        }
+        if self.ocr_run.is_some() {
+            self.notify_tr("Text recognition is already running; use Scan & OCR ▸ Recognize Text on the scan afterwards");
+            return;
+        }
+        log::debug!("scan: making the new document searchable ({language}, engine {})", settings.engine.name());
+        self.start_scan_ocr(ctx, id, settings);
     }
 
     fn notify_scan_error(&mut self, error: &ScanError) {
@@ -1211,7 +1287,7 @@ mod tests {
     fn auto_rotate_runs_after_the_scan_and_the_pdf_has_upright_pages() {
         let ctx = egui::Context::default();
         let mut app = PdfCraftApp::for_unit_tests();
-        let after = AfterScan { auto_rotate: true, ..AfterScan::default() };
+        let after = AfterScan { auto_rotate: true, ocr: false, language: "en".into(), ..AfterScan::default() };
         let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Feeder) };
         app.finish_scan_round(&ctx, pages, vec![text_scan(1, 1), text_scan(2, 0), text_scan(3, 3)], false, Ok(()));
         assert!(matches!(app.scan_flow, Some(ScanFlow::Finishing(_))), "turning pages before the PDF is made");
@@ -1225,15 +1301,48 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_auto_rotate_keeps_the_pages() {
+    fn cancelling_auto_rotate_keeps_the_pages_and_skips_ocr() {
         let ctx = egui::Context::default();
         let mut app = PdfCraftApp::for_unit_tests();
-        let after = AfterScan { auto_rotate: true, ..AfterScan::default() };
+        let after = AfterScan { auto_rotate: true, ocr: true, language: "en".into(), ..AfterScan::default() };
         let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Feeder) };
         app.finish_scan_round(&ctx, pages, vec![text_scan(1, 1), text_scan(2, 1), text_scan(3, 1)], false, Ok(()));
         app.cancel_scan();
         finish(&mut app, &ctx);
         assert_eq!(app.session.docs()[0].info.pages.len(), 3);
+        assert!(app.ocr_run.is_none(), "no OCR after a cancel");
+    }
+
+    #[test]
+    fn make_searchable_runs_the_existing_ocr_on_the_new_document() {
+        let ctx = egui::Context::default();
+        let mut app = PdfCraftApp::for_unit_tests();
+        let after = AfterScan { auto_rotate: false, ocr: true, language: "en".into(), ..AfterScan::default() };
+        let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Flatbed) };
+        app.finish_scan_round(&ctx, pages, vec![text_scan(1, 0)], false, Ok(()));
+        assert_eq!(app.session.docs().len(), 1, "the PDF is made first");
+        let available = pdfcraft_engine::ocr::engine_unavailable_reason(app.ocr_draft.settings().engine).is_none();
+        // With the models present it reads the new document with its progress on the scan card; without them it says
+        // why and keeps the PDF.
+        assert_eq!(app.ocr_run.as_ref().map(|r| r.scan), available.then_some(true));
+    }
+
+    #[test]
+    fn auto_rotate_ocr_and_language_are_remembered() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        assert!(app.scanner_prefs.auto_rotate && !app.scanner_prefs.ocr, "auto-rotate on and OCR off by default");
+        app.scanner_prefs.auto_rotate = false;
+        app.scanner_prefs.ocr = true;
+        app.scanner_prefs.language = "en".into();
+        let mut restored = PdfCraftApp::for_unit_tests();
+        restored.apply_settings(&app.settings_snapshot());
+        assert_eq!(restored.scanner_prefs.after(), AfterScan { auto_rotate: false, ocr: true, language: "en".into(), split: false, deskew: true });
+        // Preferences saved before these existed keep the defaults; an unknown language falls back.
+        let old: ScannerPrefs =
+            serde_json::from_str(r#"{"device":"d","source":"feeder","color":"gray","dpi":200,"size":"a4","prompt":true}"#).unwrap();
+        assert_eq!(old.after(), AfterScan { auto_rotate: true, split: false, deskew: true, ocr: false, language: "en".into() });
+        let odd = ScannerPrefs { language: "xx".into(), ..ScannerPrefs::default() };
+        assert_eq!(odd.after().language, "en");
     }
 
     #[test]
@@ -1285,7 +1394,7 @@ mod tests {
 
     #[test]
     fn a_book_spread_is_split_into_two_pages_and_only_the_tilted_one_is_straightened() {
-        let after = AfterScan { auto_rotate: true, split: true, deskew: true };
+        let after = AfterScan { auto_rotate: true, split: true, deskew: true, ..AfterScan::default() };
         let out = process_page(book_spread(1.5), &after);
         assert_eq!(out.len(), 2, "left then right");
         let (left, right) = (&out[0].1, &out[1].1);
@@ -1317,7 +1426,7 @@ mod tests {
     fn a_split_spread_makes_two_pdf_pages() {
         let ctx = egui::Context::default();
         let mut app = PdfCraftApp::for_unit_tests();
-        let after = AfterScan { auto_rotate: true, split: true, deskew: true };
+        let after = AfterScan { auto_rotate: true, split: true, deskew: true, ..AfterScan::default() };
         let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Flatbed) };
         app.finish_scan_round(&ctx, pages, vec![book_spread(1.0), text_scan(2, 0)], false, Ok(()));
         finish(&mut app, &ctx);
@@ -1360,7 +1469,7 @@ mod tests {
         let dir = std::env::var("PDFCRAFT_SPREAD_OUT").unwrap_or_else(|_| "/tmp".into());
         let prefix = std::env::var("PDFCRAFT_SPREAD_PREFIX").unwrap_or_else(|_| "page".into());
         let page = ScannedPage { number: 1, format: PageFormat::Png, bytes: std::fs::read(path).unwrap(), dpi: 150 };
-        let after = AfterScan { auto_rotate: true, split: true, deskew: true };
+        let after = AfterScan { auto_rotate: true, split: true, deskew: true, ..AfterScan::default() };
         let out = process_page(page, &after);
         for (i, (p, notes)) in out.iter().enumerate() {
             let (w, h) = size_of(p);
@@ -1373,6 +1482,38 @@ mod tests {
             );
             std::fs::write(format!("{dir}/{prefix}{}.png", i + 1), &p.bytes).unwrap();
         }
+    }
+
+    /// End to end with the real OCR models and a real scan: `PDFCRAFT_SCAN_SAMPLE` names a PNG of text scanned
+    /// sideways (at `PDFCRAFT_SCAN_SAMPLE_DPI`, default 150). It is turned upright, made into Scan.pdf and made
+    /// searchable, with the progress on the scan card.
+    #[test]
+    #[ignore = "needs the OCR models and a sample scan"]
+    fn sideways_scan_becomes_an_upright_searchable_pdf() {
+        let Some(path) = std::env::var_os("PDFCRAFT_SCAN_SAMPLE") else { return };
+        let dpi = std::env::var("PDFCRAFT_SCAN_SAMPLE_DPI").ok().and_then(|d| d.parse().ok()).unwrap_or(150);
+        let page = ScannedPage { number: 1, format: PageFormat::Png, bytes: std::fs::read(path).unwrap(), dpi };
+        let ctx = egui::Context::default();
+        let mut app = PdfCraftApp::for_unit_tests();
+        let after = AfterScan { auto_rotate: true, ocr: true, language: "en".into(), ..AfterScan::default() };
+        let pages = Pages { prompt: false, after, ..kept(Vec::new(), PaperSource::Flatbed) };
+        app.finish_scan_round(&ctx, pages, vec![page], false, Ok(()));
+        finish(&mut app, &ctx);
+        assert!(app.ocr_run.as_ref().is_some_and(|r| r.scan), "OCR started on the new document");
+        for _ in 0..3000 {
+            if app.ocr_run.is_none() {
+                break;
+            }
+            app.poll_ocr(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(app.ocr_run.is_none(), "OCR finished");
+        let doc = &app.session.docs()[0];
+        let p = &doc.info.pages[0];
+        eprintln!("page {} x {} pt", p.width, p.height);
+        let text = pdfcraft_engine::export::Exporter::new(doc).text(0).unwrap_or_default();
+        eprintln!("text: {}", text.chars().take(300).collect::<String>());
+        assert!(text.split_whitespace().count() > 20, "searchable: {text}");
     }
 
     #[cfg(not(windows))]
